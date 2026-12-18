@@ -1,0 +1,16 @@
+function	cases	py_vs_rust_pass	py_vs_portable_pass	rust_vs_portable_identical
+meihualu_window_funnel	1168	1130	1130	1168
+meihualu_funnel_step_times	99	91	91	99
+meihualu_window_funnel_i32	97	89	89	97
+meihualu_retention	192	192	192	192
+meihualu_session_ids	147	138	138	147
+meihualu_session_count	145	136	136	145
+meihualu_session_durations	145	130	130	145
+meihualu_session_bounds	145	136	136	145
+meihualu_session_bounce_rate	145	136	136	145
+meihualu_path_transitions	191	185	185	191
+meihualu_path_compact	187	187	187	187
+meihualu_sequence_match	285	281	281	285
+meihualu_time_between_events	235	233	233	235
+meihualu_funnel_counts	22	22	22	22
+TOTAL	3203	3086	3086	3203
