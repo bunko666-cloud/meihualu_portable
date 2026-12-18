@@ -4,9 +4,9 @@
 # compares each installation with the pure-Python reference in tests/oracle_meihualu.py.
 # Needs neither the Rust extension nor network access. Functional check only (no timing).
 #
-# The Python reference uses exact arithmetic. The 117 cases whose timestamps contain 'infinity' or
-# '-infinity' differ from it in the same way in Rust meihualu 0.1.0 and in meihualu_portable (int64 wrap of
-# the +/-infinity representation); they are listed as known differences. Any other difference fails.
+# Since 0.1.1 the Python reference and meihualu_portable must agree on every case: +/-infinity
+# timestamps are rejected with SQLSTATE 22008, oversized max_steps / num_buckets with SQLSTATE 54000,
+# and NULL arguments of the non-STRICT functions with SQLSTATE 22004 (compared by SQLSTATE and message).
 #
 # Environment:
 #   PG       PostgreSQL major version (required), e.g. 16; binaries are taken from /usr/lib/postgresql/$PG/bin
@@ -14,8 +14,8 @@
 #   WORKDIR  directory for the temporary cluster and socket (default: a new directory under TMPDIR)
 # Usage: PG=16 tests/ci_check.sh [OUTDIR]
 set -euo pipefail
-EXPECT=3203
-EXPECT_PY=3086
+EXPECT=3282
+EXPECT_PY=3282
 : "${PG:?set PG to the PostgreSQL major version}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT=${1:-ci-results}
@@ -43,7 +43,7 @@ $PSQL -d postgres -Atc "SELECT 1 FROM pg_roles WHERE rolname = '$RUNUSER'" | gre
 $SUDO cp "$ROOT/meihualu_portable.control" "$ROOT"/meihualu_portable--*.sql "$EXTDIR/"
 
 fail=0
-printf "pg\tmode\tinstall\tcases\tpy_vs_portable_pass\tknown_infinity_differences\tunexpected_differences\tresult\n" > "$OUT/ci_summary.tsv"
+printf "pg\tmode\tinstall\tcases\tpy_vs_portable_pass\tunexpected_differences\tresult\n" > "$OUT/ci_summary.tsv"
 for m in plain fs tle; do
   db="ci_$m"
   $PSQL -d postgres -c "DROP DATABASE IF EXISTS $db" -c "CREATE DATABASE $db" > /dev/null
@@ -63,8 +63,7 @@ for m in plain fs tle; do
   python3 "$ROOT/tests/oracle_meihualu.py" --psql "$BIN/psql" --host "$WORK" --port "$PORT" --db "$db" \
     --rust-schema none --port-schema "$sch" --outdir "$OUT" --tag "$tag" > "$OUT/oracle_$tag.log" 2>&1 || true
   read -r c p <<< "$(awk -F'\t' '$1=="TOTAL"{print $2,$4}' "$OUT/oracle_${tag}_summary.tsv" 2>/dev/null || echo "0 0")"
-  known=$(awk -F'\t' 'NR>1 && $1=="py_vs_portable" && $3 ~ /^inf_/' "$OUT/oracle_${tag}_failures.tsv" 2>/dev/null | wc -l)
-  unexp=$(awk -F'\t' 'NR>1 && $1=="py_vs_portable" && $3 !~ /^inf_/' "$OUT/oracle_${tag}_failures.tsv" 2>/dev/null | wc -l)
+  unexp=$(awk -F'\t' 'NR>1 && $1=="py_vs_portable"' "$OUT/oracle_${tag}_failures.tsv" 2>/dev/null | wc -l)
   # uninstall check
   if [ "$m" = plain ]; then U="$ROOT/uninstall_plain.sql"; else U="$ROOT/uninstall_extension.sql"; fi
   $PSQL -d $db -v ON_ERROR_STOP=1 -f "$U" > "$OUT/uninstall_$m.log" 2>&1 || irc=$?
@@ -72,8 +71,8 @@ for m in plain fs tle; do
   inst=ok; [ "$irc" -eq 0 ] || inst="FAIL(rc=$irc)"
   res=PASS
   if [ "$irc" -ne 0 ] || [ "$c" != "$EXPECT" ] || [ "$p" != "$EXPECT_PY" ] || [ "$unexp" -ne 0 ] || [ "$left" -ne 0 ]; then res=FAIL; fail=1; fi
-  printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$PG" "$m" "$inst" "$c" "$p" "$known" "$unexp" "$res" >> "$OUT/ci_summary.tsv"
-  echo "PG $PG mode $m: install=$inst py_vs_portable=$p/$c known_infinity_differences=$known unexpected=$unexp remaining_functions_after_uninstall=$left -> $res"
+  printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$PG" "$m" "$inst" "$c" "$p" "$unexp" "$res" >> "$OUT/ci_summary.tsv"
+  echo "PG $PG mode $m: install=$inst py_vs_portable=$p/$c differences=$unexp remaining_functions_after_uninstall=$left -> $res"
 done
 cat "$OUT/ci_summary.tsv"
 exit $fail

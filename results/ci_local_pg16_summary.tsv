@@ -1,4 +1,4 @@
-pg	mode	install	cases	py_vs_portable_pass	known_infinity_differences	unexpected_differences	result
-16	plain	ok	3203	3086	117	0	PASS
-16	fs	ok	3203	3086	117	0	PASS
-16	tle	ok	3203	3086	117	0	PASS
+pg	mode	install	cases	py_vs_portable_pass	unexpected_differences	result
+16	plain	ok	3282	3282	0	PASS
+16	fs	ok	3282	3282	0	PASS
+16	tle	ok	3282	3282	0	PASS

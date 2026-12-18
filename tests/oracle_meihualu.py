@@ -4,8 +4,10 @@ Functional comparison only (no timing).
 Usage: oracle_meihualu.py --psql PATH --host SOCKDIR --port PORT --db DB [--rust-schema public|none] --port-schema SCHEMA --outdir DIR --tag NAME
 With --rust-schema none only Python vs portable is compared.
 The Python reference re-implements the documented meihualu semantics independently, with exact integer
-microsecond arithmetic (no int64 wrap); cases where Rust/portable int64 arithmetic wraps (+/-infinity
-timestamps) are therefore reported as differences and analysed separately.
+microsecond arithmetic.
+Since 0.1.1, +/-infinity timestamps are rejected with SQLSTATE 22008, max_steps / num_buckets above 10000000
+with SQLSTATE 54000, and NULL arguments of the non-STRICT functions with SQLSTATE 22004; expected errors are
+compared by SQLSTATE and message.
 """
 import argparse, subprocess, json, math, os, random, datetime
 from decimal import Decimal
@@ -487,6 +489,87 @@ for mode in ["x", "FIRST", ""]:
     edge.append(("meihualu_time_between_events", "badmode/" + mode, lambda S, mode=mode: "%s.meihualu_time_between_events(%s, %s, 'view', 'cart', %s)" % (S, tsarr(bts), txtarr(bev), q(mode)), E_("invalid mode '%s': expected 'first', 'min', or 'median'" % mode), "float"))
 for e in edge: C(*e)
 
+# ---------------- 0.1.1 cases ----------------
+def NULLARG(fn, param): return (ERRK, '%s: argument "%s" must not be NULL' % (fn, param), "22004")
+def INFERR(fn): return (ERRK, '%s: infinite timestamp is not supported (argument "ts")' % fn, "22008")
+INFMSG_HINT = "Remove 'infinity' or '-infinity' from the timestamp array."
+
+# updated expectations for the NULL-argument cases of the non-STRICT functions
+NULLMAP = {
+  ("meihualu_path_transitions", "null_ts"): NULLARG("meihualu_path_transitions", "ts"),
+  ("meihualu_path_transitions", "null_events"): NULLARG("meihualu_path_transitions", "events"),
+  ("meihualu_path_transitions", "null_dedup"): NULLARG("meihualu_path_transitions", "dedup_consecutive"),
+  ("meihualu_path_transitions", "all_null"): NULLARG("meihualu_path_transitions", "ts"),
+  ("meihualu_sequence_match", "null_ts"): NULLARG("meihualu_sequence_match", "ts"),
+  ("meihualu_sequence_match", "null_events"): NULLARG("meihualu_sequence_match", "events"),
+  ("meihualu_sequence_match", "null_pattern"): NULLARG("meihualu_sequence_match", "pattern"),
+  ("meihualu_sequence_match", "null_ts_empty_pattern"): NULLARG("meihualu_sequence_match", "ts"),
+}
+for c in cases:
+    k = (c["fn"], c["key"])
+    if k in NULLMAP: c["exp"] = NULLMAP[k]
+
+# every infinity dataset now expects 22008 in all 13 functions that take timestamptz[]
+n_inf_upd = 0
+for c in cases:
+    if c["key"].startswith("inf_") and not c["key"].startswith("inf011"):
+        c["exp"] = INFERR(c["fn"]); n_inf_upd += 1
+
+IT = "ARRAY['%s','infinity']::timestamptz[]" % fmt(0)
+NT = "ARRAY['-infinity','%s']::timestamptz[]" % fmt(60)
+EV2 = "ARRAY['view','cart']"
+def inf_calls(T):
+    return [
+      ("meihualu_window_funnel", "int", "%s.meihualu_window_funnel(600, %s, %s, ARRAY['view','cart'])"),
+      ("meihualu_window_funnel_i32", "int", "%s.meihualu_window_funnel_i32(600, %s, ARRAY[1,2], ARRAY[1,2])"),
+      ("meihualu_funnel_step_times", "fusec", "%s.meihualu_funnel_step_times(600, %s, %s, ARRAY['view','cart'])"),
+      ("meihualu_retention", "bool", "%s.meihualu_retention(%s, %s, 'view', 'cart', 60, 3)"),
+      ("meihualu_session_ids", "intarr_null", "%s.meihualu_session_ids(%s, 60)"),
+      ("meihualu_session_count", "int", "%s.meihualu_session_count(%s, 60)"),
+      ("meihualu_session_durations", "floatarr", "%s.meihualu_session_durations(%s, 60)"),
+      ("meihualu_session_bounds", "bounds", "%s.meihualu_session_bounds(%s, 60)"),
+      ("meihualu_session_bounce_rate", "float", "%s.meihualu_session_bounce_rate(%s, 60)"),
+      ("meihualu_path_transitions", "textarr", "%s.meihualu_path_transitions(%s, %s)"),
+      ("meihualu_path_compact", "text", "%s.meihualu_path_compact(%s, %s)"),
+      ("meihualu_sequence_match", "bool1", "%s.meihualu_sequence_match(%s, %s, ARRAY['view','cart'])"),
+      ("meihualu_time_between_events", "float", "%s.meihualu_time_between_events(%s, %s, 'view', 'cart')"),
+    ]
+for tag, T in [("inf011_pos", IT), ("inf011_neg", NT), ("inf011_multidim", "ARRAY[['-infinity','%s'],['%s','%s']]::timestamptz[]" % (fmt(0), fmt(10), fmt(20))),
+               ("inf011_with_null_elem", "ARRAY[NULL,'infinity']::timestamptz[]")]:
+    for fn, kind, tmpl in inf_calls(T):
+        C(fn, tag, lambda S, tmpl=tmpl, T=T: tmpl % ((S, T, EV2) if tmpl.count("%s") == 3 else (S, T)), INFERR(fn), kind)
+
+# infinity combined with other invalid arguments: the infinity check runs first in every function
+C("meihualu_window_funnel", "inf011_badmode", lambda S: "%s.meihualu_window_funnel(600, %s, %s, ARRAY['view'], 'nope')" % (S, IT, EV2), INFERR("meihualu_window_funnel"), "int")
+C("meihualu_session_count", "inf011_badtimeout", lambda S: "%s.meihualu_session_count(%s, -1)" % (S, IT), INFERR("meihualu_session_count"), "int")
+C("meihualu_time_between_events", "inf011_badmode", lambda S: "%s.meihualu_time_between_events(%s, %s, 'view', 'cart', 'x')" % (S, IT, EV2), INFERR("meihualu_time_between_events"), "float")
+C("meihualu_path_transitions", "inf011_badtimeout", lambda S: "%s.meihualu_path_transitions(%s, %s, -5)" % (S, IT, EV2), INFERR("meihualu_path_transitions"), "textarr")
+C("meihualu_sequence_match", "inf011_badgap", lambda S: "%s.meihualu_sequence_match(%s, %s, ARRAY['view'], -5)" % (S, IT, EV2), INFERR("meihualu_sequence_match"), "bool1")
+# NULL before infinity (non-STRICT functions): NULL argument error first
+C("meihualu_path_transitions", "null011_events_and_inf_ts", lambda S: "%s.meihualu_path_transitions(%s, NULL)" % (S, IT), NULLARG("meihualu_path_transitions", "events"), "textarr")
+C("meihualu_path_transitions", "null011_dedup_and_inf_ts", lambda S: "%s.meihualu_path_transitions(%s, %s, NULL, NULL)" % (S, IT, EV2), NULLARG("meihualu_path_transitions", "dedup_consecutive"), "textarr")
+C("meihualu_path_transitions", "null011_ts_null_events_null", lambda S: "%s.meihualu_path_transitions(NULL, NULL)" % S, NULLARG("meihualu_path_transitions", "ts"), "textarr")
+C("meihualu_sequence_match", "null011_events_and_inf_ts", lambda S: "%s.meihualu_sequence_match(%s, NULL, ARRAY['view'])" % (S, IT), NULLARG("meihualu_sequence_match", "events"), "bool1")
+C("meihualu_sequence_match", "null011_pattern_and_inf_ts", lambda S: "%s.meihualu_sequence_match(%s, %s, NULL)" % (S, IT, EV2), NULLARG("meihualu_sequence_match", "pattern"), "bool1")
+C("meihualu_sequence_match", "null011_all_null", lambda S: "%s.meihualu_sequence_match(NULL, NULL, NULL)" % S, NULLARG("meihualu_sequence_match", "ts"), "bool1")
+C("meihualu_path_transitions", "null011_events_null_ts_ok", lambda S: "%s.meihualu_path_transitions(%s, NULL, 60, false)" % (S, tsarr(bts)), NULLARG("meihualu_path_transitions", "events"), "textarr")
+# STRICT functions: NULL ts argument with infinity elsewhere -> NULL
+C("meihualu_window_funnel", "null011_ts_arg", lambda S: "%s.meihualu_window_funnel(600, NULL, %s, ARRAY['view'])" % (S, EV2), None, "int")
+C("meihualu_retention", "null011_ts_arg", lambda S: "%s.meihualu_retention(NULL, %s, 'view', 'cart', 60, 3)" % (S, EV2), None, "bool")
+C("meihualu_session_bounds", "null011_ts_arg", lambda S: "%s.meihualu_session_bounds(NULL, 60)" % S, None, "bounds")
+
+# funnel_counts / retention limits
+def LIMFC(m): return (ERRK, "meihualu_funnel_counts: max_steps %d is too large (limit 10000000)" % m, "54000")
+def LIMRT(n): return (ERRK, "meihualu_retention: num_buckets %d is too large (limit 10000000)" % n, "54000")
+for m in [10000001, 20000000, 1073741823, 2147483647]:
+    C("meihualu_funnel_counts", "limit011/%d" % m, lambda S, m=m: "%s.meihualu_funnel_counts(%d, ARRAY[1,3])" % (S, m), LIMFC(m), "intarr")
+C("meihualu_funnel_counts", "limit011/10000000", lambda S: "array_length(%s.meihualu_funnel_counts(10000000, ARRAY[1,3]), 1)" % S, 10000000, "int")
+C("meihualu_funnel_counts", "limit011/9999999", lambda S: "array_length(%s.meihualu_funnel_counts(9999999, ARRAY[1,3]), 1)" % S, 9999999, "int")
+for n in [10000001, 50000000, 1073741823, 2147483647]:
+    C("meihualu_retention", "limit011/%d" % n, lambda S, n=n: "%s.meihualu_retention(%s, %s, 'view', 'cart', 60, %d)" % (S, tsarr(bts), txtarr(bev), n), LIMRT(n), "bool")
+C("meihualu_retention", "limit011/10000000", lambda S: "array_length(%s.meihualu_retention(%s, %s, 'view', 'cart', 60, 10000000), 1)" % (S, tsarr(bts), txtarr(bev)), 10000000, "int")
+C("meihualu_retention", "limit011/inf_ts_and_big_nb", lambda S: "%s.meihualu_retention(%s, %s, 'view', 'cart', 60, 20000000)" % (S, IT, EV2), INFERR("meihualu_retention"), "bool")
+
 # ---------------- execution ----------------
 def run(schema):
     lines = ["SET statement_timeout = '120s';", "SET temp_file_limit = '1GB';", "SET timezone = 'Asia/Taipei';",
@@ -569,9 +652,9 @@ def parse_ranges(s):
 def compare(c, r):
     exp = c["exp"]
     if r is None: return False, "no output"
-    if isinstance(exp, tuple) and len(exp) == 2 and exp[0] == ERRK:
-        if r[0] == "ERR" and r[2] == exp[1]: return True, ""
-        return False, "expected error %r got %r" % (exp[1], r)
+    if isinstance(exp, tuple) and len(exp) >= 2 and exp[0] == ERRK:
+        if r[0] == "ERR" and r[2] == exp[1] and (len(exp) < 3 or r[1] == exp[2]): return True, ""
+        return False, "expected error %r got %r" % (exp[1:], r)
     if exp is None and not (isinstance(exp, tuple)):
         # NULL result expected (strict NULL arg or bounce rate of empty)
         if r[0] == "OK" and r[1] is None: return True, ""

@@ -1,14 +1,16 @@
--- meihualu_portable 0.1.0 pg_tle installer
+-- meihualu_portable 0.1.1 pg_tle installer
 -- Registers meihualu_portable as a Trusted Language Extension (requires pg_tle and pgtle_admin role).
 -- Usage: psql -X -d YOURDB -f pgtle_install_meihualu_portable.sql   then: CREATE EXTENSION meihualu_portable;
 \set ON_ERROR_STOP on
 SELECT pgtle.install_extension(
 'meihualu_portable',
-'0.1.0',
+'0.1.1',
 'meihualu_portable: pure SQL/PL/pgSQL portable edition of meihualu (event funnel windowFunnel, retention, sessionization, path transitions)',
 $_meihualu_portable_$
--- meihualu_portable 0.1.0: pure SQL/PL/pgSQL portable edition of meihualu 0.1.0
+-- meihualu_portable 0.1.1: pure SQL/PL/pgSQL portable edition of meihualu 0.1.1
 -- Same function names, signatures and semantics as the Rust/pgrx meihualu extension.
+-- 0.1.1: +/-infinity timestamps are rejected with SQLSTATE 22008; max_steps / num_buckets above 10000000 are rejected with SQLSTATE 54000;
+-- NULL arguments of the non-STRICT functions raise SQLSTATE 22004 with a named-argument message.
 -- Runs on stock PostgreSQL (LANGUAGE sql / plpgsql only), installable via CREATE EXTENSION or pg_tle.
 
 \echo Use "CREATE EXTENSION meihualu_portable" to load this file. \quit
@@ -16,7 +18,7 @@ $_meihualu_portable_$
 -- ===== internal helpers (prefix meihualu_portable_) =====
 
 -- timestamptz -> microseconds since 2000-01-01 (the internal PostgreSQL representation, as used by Rust meihualu).
--- +/-infinity map to the extreme bigint values, exactly as the Rust/pgrx conversion does.
+-- (Since 0.1.1 +/-infinity never reach this helper: the public functions reject them first.)
 CREATE FUNCTION @extschema@.meihualu_portable_ts_us(t timestamptz) RETURNS bigint LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT AS $f$
   SELECT CASE WHEN t = 'infinity'::timestamptz THEN 9223372036854775807::bigint
               WHEN t = '-infinity'::timestamptz THEN (-9223372036854775807::bigint - 1)
@@ -181,12 +183,32 @@ CREATE FUNCTION @extschema@.meihualu_portable_count_steps(steps anyarray) RETURN
   SELECT count(*)::int FROM unnest(steps) x WHERE x IS NOT NULL
 $f$;
 
+-- 0.1.1: NULL arguments that are not allowed raise SQLSTATE 22004 (null_value_not_allowed)
+-- with the message <function_name>: argument "<param>" must not be NULL (same as Rust meihualu 0.1.1 and lanque 0.1.2).
+CREATE FUNCTION @extschema@.meihualu_portable_null_arg(fn_name text, arg_name text) RETURNS void LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $f$
+BEGIN
+  RAISE EXCEPTION '%: argument "%" must not be NULL', fn_name, arg_name
+    USING ERRCODE = '22004';
+END $f$;
+-- 0.1.1: reject +/-infinity timestamps inside a timestamptz[] argument (SQLSTATE 22008), same message as Rust meihualu 0.1.1.
+-- NULL arguments are handled before this check (STRICT functions return NULL; the non-STRICT functions raise their
+-- existing NULL-argument errors first), so NULL is always checked before infinity. NULL elements are ignored.
+CREATE FUNCTION @extschema@.meihualu_portable_reject_inf_ts(ts timestamptz[], fn_name text, arg text) RETURNS void LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $f$
+BEGIN
+  IF ts IS NOT NULL AND EXISTS (SELECT 1 FROM unnest(ts) x WHERE x IS NOT NULL AND NOT isfinite(x)) THEN
+    RAISE EXCEPTION '%: infinite timestamp is not supported (argument "%")', fn_name, arg
+      USING ERRCODE = 'datetime_field_overflow',
+            HINT = 'Remove ''infinity'' or ''-infinity'' from the timestamp array.';
+  END IF;
+END $f$;
+
 -- ===== 1. Event funnel =====
 
 CREATE FUNCTION @extschema@.meihualu_window_funnel(window_secs double precision, ts timestamptz[], events text[], steps text[], mode text DEFAULT 'default')
 RETURNS int LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $f$
 DECLARE ns int;
 BEGIN
+  PERFORM @extschema@.meihualu_portable_reject_inf_ts(ts, 'meihualu_window_funnel', 'ts');
   PERFORM @extschema@.meihualu_portable_check_funnel_mode(mode);
   ns := @extschema@.meihualu_portable_count_steps(steps);
   IF ns = 0 OR window_secs < 0.0::float8 OR window_secs = 'NaN'::float8 OR window_secs = 'Infinity'::float8 OR window_secs = '-Infinity'::float8 THEN
@@ -200,6 +222,7 @@ CREATE FUNCTION @extschema@.meihualu_window_funnel_i32(window_secs double precis
 RETURNS int LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $f$
 DECLARE ns int;
 BEGIN
+  PERFORM @extschema@.meihualu_portable_reject_inf_ts(ts, 'meihualu_window_funnel_i32', 'ts');
   PERFORM @extschema@.meihualu_portable_check_funnel_mode(mode);
   ns := @extschema@.meihualu_portable_count_steps(steps);
   IF ns = 0 OR window_secs < 0.0::float8 OR window_secs = 'NaN'::float8 OR window_secs = 'Infinity'::float8 OR window_secs = '-Infinity'::float8 THEN
@@ -213,6 +236,7 @@ CREATE FUNCTION @extschema@.meihualu_funnel_step_times(window_secs double precis
 RETURNS double precision[] LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $f$
 DECLARE ns int; r jsonb;
 BEGIN
+  PERFORM @extschema@.meihualu_portable_reject_inf_ts(ts, 'meihualu_funnel_step_times', 'ts');
   ns := @extschema@.meihualu_portable_count_steps(steps);
   IF ns = 0 OR window_secs < 0.0::float8 OR window_secs = 'NaN'::float8 OR window_secs = 'Infinity'::float8 OR window_secs = '-Infinity'::float8 THEN
     RETURN '{}'::double precision[];
@@ -222,8 +246,8 @@ BEGIN
   RETURN ARRAY(SELECT (v::text)::float8 / 1000000.0 FROM jsonb_array_elements(r) WITH ORDINALITY AS e(v, o) ORDER BY o);
 END $f$;
 
--- Rust meihualu 0.1.0 aborts the backend (memory allocation failure) for very large max_steps;
--- the portable edition raises a catchable error instead of allocating an array of max_steps entries.
+-- max_steps chooses the length of the returned array; values above 10000000 are rejected (SQLSTATE 54000),
+-- the same limit and message as Rust meihualu 0.1.1 (Rust meihualu 0.1.0 aborted the backend for very large max_steps).
 CREATE FUNCTION @extschema@.meihualu_funnel_counts(max_steps int, reached_steps int[])
 RETURNS bigint[] LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $f$
 DECLARE r int; m int; k int; counts bigint[];
@@ -232,7 +256,7 @@ BEGIN
     RETURN '{}'::bigint[];
   END IF;
   IF max_steps > 10000000 THEN
-    RAISE EXCEPTION 'meihualu_funnel_counts: max_steps % is too large (portable edition limit 10000000)', max_steps
+    RAISE EXCEPTION 'meihualu_funnel_counts: max_steps % is too large (limit 10000000)', max_steps
       USING ERRCODE = '54000';
   END IF;
   m := max_steps;
@@ -253,10 +277,15 @@ DECLARE
   n int; bucket_us bigint; t0 bigint; flags boolean[];
   ta timestamptz[]; ea text[]; i int; lim int; e text; u bigint; b numeric;
 BEGIN
+  PERFORM @extschema@.meihualu_portable_reject_inf_ts(ts, 'meihualu_retention', 'ts');
   IF num_buckets <= 0 OR bucket_secs <= 0.0::float8 OR bucket_secs = 'NaN'::float8 OR bucket_secs = 'Infinity'::float8 OR bucket_secs = '-Infinity'::float8 THEN
     RETURN '{}'::boolean[];
   END IF;
   n := num_buckets;
+  IF num_buckets > 10000000 THEN
+    RAISE EXCEPTION 'meihualu_retention: num_buckets % is too large (limit 10000000)', num_buckets
+      USING ERRCODE = '54000';
+  END IF;
   bucket_us := @extschema@.meihualu_portable_secs_us(bucket_secs);
   IF bucket_us <= 0 THEN
     RETURN array_fill(false, ARRAY[n]);
@@ -307,6 +336,7 @@ DECLARE
   us bigint[]; pos int[]; m int; i int; sid int; prev bigint;
   out int[];
 BEGIN
+  PERFORM @extschema@.meihualu_portable_reject_inf_ts(ts, 'meihualu_session_ids', 'ts');
   PERFORM @extschema@.meihualu_portable_check_timeout(timeout_secs);
   timeout_us := @extschema@.meihualu_portable_secs_us(timeout_secs);
   a := @extschema@.meihualu_portable_flat_ts(ts);
@@ -336,6 +366,7 @@ CREATE FUNCTION @extschema@.meihualu_session_count(ts timestamptz[], timeout_sec
 RETURNS int LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $f$
 DECLARE v bigint[]; m int; c int; i int; timeout_us bigint;
 BEGIN
+  PERFORM @extschema@.meihualu_portable_reject_inf_ts(ts, 'meihualu_session_count', 'ts');
   PERFORM @extschema@.meihualu_portable_check_timeout(timeout_secs);
   timeout_us := @extschema@.meihualu_portable_secs_us(timeout_secs);
   v := @extschema@.meihualu_portable_sorted_us(@extschema@.meihualu_portable_flat_ts(ts));
@@ -352,6 +383,7 @@ CREATE FUNCTION @extschema@.meihualu_session_durations(ts timestamptz[], timeout
 RETURNS double precision[] LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $f$
 DECLARE v bigint[]; m int; i int; timeout_us bigint; durs double precision[] := '{}'; s_start bigint; s_end bigint;
 BEGIN
+  PERFORM @extschema@.meihualu_portable_reject_inf_ts(ts, 'meihualu_session_durations', 'ts');
   PERFORM @extschema@.meihualu_portable_check_timeout(timeout_secs);
   timeout_us := @extschema@.meihualu_portable_secs_us(timeout_secs);
   v := @extschema@.meihualu_portable_sorted_us(@extschema@.meihualu_portable_flat_ts(ts));
@@ -374,6 +406,7 @@ CREATE FUNCTION @extschema@.meihualu_session_bounds(ts timestamptz[], timeout_se
 RETURNS tstzrange[] LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $f$
 DECLARE v bigint[]; m int; i int; timeout_us bigint; out tstzrange[] := '{}'; s_start bigint; s_end bigint;
 BEGIN
+  PERFORM @extschema@.meihualu_portable_reject_inf_ts(ts, 'meihualu_session_bounds', 'ts');
   PERFORM @extschema@.meihualu_portable_check_timeout(timeout_secs);
   timeout_us := @extschema@.meihualu_portable_secs_us(timeout_secs);
   v := @extschema@.meihualu_portable_sorted_us(@extschema@.meihualu_portable_flat_ts(ts));
@@ -396,6 +429,7 @@ CREATE FUNCTION @extschema@.meihualu_session_bounce_rate(ts timestamptz[], timeo
 RETURNS double precision LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $f$
 DECLARE v bigint[]; m int; i int; timeout_us bigint; total bigint := 0; bounce bigint := 0; cur bigint := 1; prev bigint;
 BEGIN
+  PERFORM @extschema@.meihualu_portable_reject_inf_ts(ts, 'meihualu_session_bounce_rate', 'ts');
   PERFORM @extschema@.meihualu_portable_check_timeout(timeout_secs);
   timeout_us := @extschema@.meihualu_portable_secs_us(timeout_secs);
   v := @extschema@.meihualu_portable_sorted_us(@extschema@.meihualu_portable_flat_ts(ts));
@@ -423,9 +457,10 @@ CREATE FUNCTION @extschema@.meihualu_path_transitions(ts timestamptz[], events t
 RETURNS text[] LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $f$
 DECLARE timeout_us bigint; items jsonb; n int; i int; edges text[] := '{}'; prev_t bigint; prev_e text; t bigint; e text; brk boolean;
 BEGIN
-  IF ts IS NULL THEN RAISE EXCEPTION '0 was null' USING ERRCODE = 'XX000'; END IF;
-  IF events IS NULL THEN RAISE EXCEPTION '1 was null' USING ERRCODE = 'XX000'; END IF;
-  IF dedup_consecutive IS NULL THEN RAISE EXCEPTION 'argument 3 must not be null' USING ERRCODE = 'XX000'; END IF;
+  IF ts IS NULL THEN PERFORM @extschema@.meihualu_portable_null_arg('meihualu_path_transitions', 'ts'); END IF;
+  IF events IS NULL THEN PERFORM @extschema@.meihualu_portable_null_arg('meihualu_path_transitions', 'events'); END IF;
+  IF dedup_consecutive IS NULL THEN PERFORM @extschema@.meihualu_portable_null_arg('meihualu_path_transitions', 'dedup_consecutive'); END IF;
+  PERFORM @extschema@.meihualu_portable_reject_inf_ts(ts, 'meihualu_path_transitions', 'ts');
   IF timeout_secs IS NOT NULL THEN
     IF timeout_secs < 0.0::float8 OR timeout_secs = 'NaN'::float8 OR timeout_secs = 'Infinity'::float8 OR timeout_secs = '-Infinity'::float8 THEN
       RAISE EXCEPTION 'timeout_secs must be non-negative and finite' USING ERRCODE = 'XX000';
@@ -459,6 +494,7 @@ CREATE FUNCTION @extschema@.meihualu_path_compact(ts timestamptz[], events text[
 RETURNS text LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $f$
 DECLARE items jsonb; n int; i int; e text; prev_e text; cnt int := 0; out text := '';
 BEGIN
+  PERFORM @extschema@.meihualu_portable_reject_inf_ts(ts, 'meihualu_path_compact', 'ts');
   IF max_len <= 0 THEN RETURN ''; END IF;
   items := @extschema@.meihualu_portable_sorted_events(@extschema@.meihualu_portable_flat_ts(ts), @extschema@.meihualu_portable_flat_text(events));
   n := jsonb_array_length(items);
@@ -482,9 +518,10 @@ RETURNS boolean LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $f$
 DECLARE pat text[]; m int; gap_us bigint; items jsonb; n int; i int; k int; t bigint; e text;
   st bigint[]; has boolean[]; prev_t bigint; gap_ok boolean;
 BEGIN
-  IF ts IS NULL THEN RAISE EXCEPTION '0 was null' USING ERRCODE = 'XX000'; END IF;
-  IF events IS NULL THEN RAISE EXCEPTION '1 was null' USING ERRCODE = 'XX000'; END IF;
-  IF pattern IS NULL THEN RAISE EXCEPTION '2 was null' USING ERRCODE = 'XX000'; END IF;
+  IF ts IS NULL THEN PERFORM @extschema@.meihualu_portable_null_arg('meihualu_sequence_match', 'ts'); END IF;
+  IF events IS NULL THEN PERFORM @extschema@.meihualu_portable_null_arg('meihualu_sequence_match', 'events'); END IF;
+  IF pattern IS NULL THEN PERFORM @extschema@.meihualu_portable_null_arg('meihualu_sequence_match', 'pattern'); END IF;
+  PERFORM @extschema@.meihualu_portable_reject_inf_ts(ts, 'meihualu_sequence_match', 'ts');
   SELECT coalesce(array_agg(x ORDER BY o), '{}'::text[]) INTO pat FROM unnest(pattern) WITH ORDINALITY AS u(x, o) WHERE x IS NOT NULL;
   m := coalesce(array_length(pat, 1), 0);
   IF m = 0 THEN RETURN true; END IF;
@@ -525,6 +562,7 @@ CREATE FUNCTION @extschema@.meihualu_time_between_events(ts timestamptz[], event
 RETURNS double precision LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $f$
 DECLARE items jsonb; n int; i int; t bigint; e text; deltas bigint[] := '{}'; pending bigint; d bigint; nd int;
 BEGIN
+  PERFORM @extschema@.meihualu_portable_reject_inf_ts(ts, 'meihualu_time_between_events', 'ts');
   IF mode NOT IN ('first', 'min', 'median') THEN
     RAISE EXCEPTION 'invalid mode ''%'': expected ''first'', ''min'', or ''median''', mode USING ERRCODE = 'XX000';
   END IF;
